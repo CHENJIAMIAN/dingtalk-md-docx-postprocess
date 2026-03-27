@@ -18,6 +18,40 @@ $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
+$script:progressActivity = "Processing DOCX"
+$script:progressStart = Get-Date
+$script:totalStages = 8
+
+function Write-StageProgress {
+    param(
+        [int]$Stage,
+        [string]$Status
+    )
+
+    $percentComplete = [math]::Floor(($Stage / $script:totalStages) * 100)
+    $elapsed = ((Get-Date) - $script:progressStart).TotalSeconds
+    $message = "Stage $Stage/$($script:totalStages): $Status (elapsed: {0:N1}s)" -f $elapsed
+
+    Write-Output $message
+    Write-Progress -Activity $script:progressActivity -Status $Status -PercentComplete $percentComplete
+}
+
+function Complete-StageProgress {
+    $elapsed = ((Get-Date) - $script:progressStart).TotalSeconds
+    Write-Output ("Completed in {0:N1}s" -f $elapsed)
+    Write-Progress -Activity $script:progressActivity -Completed
+}
+
+function Write-SubStageProgress {
+    param(
+        [string]$Stage,
+        [string]$Status
+    )
+
+    $elapsed = ((Get-Date) - $script:progressStart).TotalSeconds
+    Write-Output ("Stage {0}: {1} (elapsed: {2:N1}s)" -f $Stage, $Status, $elapsed)
+}
+
 function Get-DefaultOutputPath {
     param(
         [string]$SourcePath
@@ -30,159 +64,140 @@ function Get-DefaultOutputPath {
 
 function Update-DocumentXml {
     param(
-        [string]$XmlPath,
+        [System.Xml.XmlDocument]$Document,
+        [System.Xml.XmlNamespaceManager]$NamespaceManager,
         [string]$FillColor
     )
 
-    $encoding = [System.Text.UTF8Encoding]::new($false)
-    $content = [System.IO.File]::ReadAllText($XmlPath, $encoding)
+    $runPropertyNodes = @($Document.SelectNodes("//w:rPr[w:shd[@w:fill='$FillColor']]", $NamespaceManager))
+    foreach ($runPropertyNode in $runPropertyNodes) {
+        $shadingNodes = @($runPropertyNode.SelectNodes("./w:shd[@w:fill='$FillColor']", $NamespaceManager))
+        foreach ($shadingNode in $shadingNodes) {
+            [void]$runPropertyNode.RemoveChild($shadingNode)
+        }
 
-    $pattern = '<w:rPr>(?<before>[\s\S]*?)<w:shd\b[^>]*w:fill="' +
-        [regex]::Escape($FillColor) +
-        '"\s*/>(?<after>[\s\S]*?)</w:rPr>'
+        $boldNode = $runPropertyNode.SelectSingleNode("./w:b", $NamespaceManager)
+        if (-not $boldNode) {
+            $boldNode = $Document.CreateElement("w", "b", $NamespaceManager.LookupNamespace("w"))
+            [void]$runPropertyNode.AppendChild($boldNode)
+        }
+    }
 
-    $script:matchCount = 0
-    $updated = [regex]::Replace(
-        $content,
-        $pattern,
-        {
-            param($match)
-
-            $script:matchCount++
-            $before = $match.Groups["before"].Value
-            $after = $match.Groups["after"].Value
-            $props = $before + $after
-
-            if ($props -match '<w:b\b') {
-                return "<w:rPr>$props</w:rPr>"
-            }
-
-            return "<w:rPr>$props<w:b/></w:rPr>"
-        },
-        [System.Text.RegularExpressions.RegexOptions]::Singleline
-    )
-
-    [System.IO.File]::WriteAllText($XmlPath, $updated, $encoding)
-    return $matchCount
+    return $runPropertyNodes.Count
 }
 
 function Update-CodeBlockParagraphs {
     param(
-        [string]$XmlPath,
+        [System.Xml.XmlDocument]$Document,
+        [System.Xml.XmlNamespaceManager]$NamespaceManager,
         [string]$FillColor,
         [int]$Indent
     )
 
-    $encoding = [System.Text.UTF8Encoding]::new($false)
-    $content = [System.IO.File]::ReadAllText($XmlPath, $encoding)
-    $pattern = '<w:pPr><w:pStyle w:val="(?:dingding_code|8)"\s*/><w:shd\b[^>]*w:fill="' +
-        [regex]::Escape($FillColor) +
-        '"\s*/>(?:<w:rPr>[\s\S]*?</w:rPr>)?</w:pPr>'
-    $replacement = '<w:pPr><w:ind w:leftChars="100"/></w:pPr>'
-    $count = ([regex]::Matches($content, $pattern, [System.Text.RegularExpressions.RegexOptions]::Singleline)).Count
-    $content = [regex]::Replace($content, $pattern, $replacement, [System.Text.RegularExpressions.RegexOptions]::Singleline)
-    [System.IO.File]::WriteAllText($XmlPath, $content, $encoding)
-    return $count
+    $paragraphPropertyNodes = @(
+        $Document.SelectNodes(
+            "//w:pPr[(w:pStyle[@w:val='dingding_code'] or w:pStyle[@w:val='8']) and w:shd[@w:fill='$FillColor']]",
+            $NamespaceManager
+        )
+    )
+
+    foreach ($paragraphPropertyNode in $paragraphPropertyNodes) {
+        while ($paragraphPropertyNode.HasChildNodes) {
+            [void]$paragraphPropertyNode.RemoveChild($paragraphPropertyNode.FirstChild)
+        }
+
+        $indentNode = $Document.CreateElement("w", "ind", $NamespaceManager.LookupNamespace("w"))
+        [void]$indentNode.SetAttribute("leftChars", $NamespaceManager.LookupNamespace("w"), "100")
+        [void]$paragraphPropertyNode.AppendChild($indentNode)
+    }
+
+    return $paragraphPropertyNodes.Count
 }
 
-function Update-TableCellParagraphAlignment {
+function Update-TableFormatting {
     param(
         [string]$XmlPath
     )
 
     $encoding = [System.Text.UTF8Encoding]::new($false)
     $content = [System.IO.File]::ReadAllText($XmlPath, $encoding)
-    $script:tableParagraphCount = 0
+    $document = New-Object System.Xml.XmlDocument
+    $document.PreserveWhitespace = $true
+    $document.LoadXml($content)
 
-    $updated = [regex]::Replace(
-        $content,
-        '<w:tc\b[\s\S]*?</w:tc>',
-        {
-            param($cellMatch)
+    $namespaceManager = New-Object System.Xml.XmlNamespaceManager($document.NameTable)
+    $namespaceManager.AddNamespace("w", "http://schemas.openxmlformats.org/wordprocessingml/2006/main")
 
-            return [regex]::Replace(
-                $cellMatch.Value,
-                '<w:p\b(?<attrs>[^>]*)>(?<inner>[\s\S]*?)</w:p>',
-                {
-                    param($paragraphMatch)
+    $tableNodes = @($document.SelectNodes("//w:tbl", $namespaceManager))
+    $tableAutoFitCount = $tableNodes.Count
+    $tableParagraphCount = 0
 
-                    $script:tableParagraphCount++
-                    $paragraph = $paragraphMatch.Value
+    for ($index = 0; $index -lt $tableNodes.Count; $index++) {
+        $tableNode = $tableNodes[$index]
+        Write-Output ("Table progress: {0}/{1}" -f ($index + 1), $tableNodes.Count)
 
-                    if ($paragraph -match '<w:pPr>') {
-                        if ($paragraph -match '<w:jc\b[^>]*/>') {
-                            return [regex]::Replace($paragraph, '<w:jc\b[^>]*/>', '<w:jc w:val="left"/>', 1)
-                        }
+        $tblPrNode = $tableNode.SelectSingleNode("./w:tblPr", $namespaceManager)
+        if (-not $tblPrNode) {
+            $tblPrNode = $document.CreateElement("w", "tblPr", $namespaceManager.LookupNamespace("w"))
+            if ($tableNode.FirstChild) {
+                [void]$tableNode.InsertBefore($tblPrNode, $tableNode.FirstChild)
+            }
+            else {
+                [void]$tableNode.AppendChild($tblPrNode)
+            }
+        }
 
-                        return $paragraph.Replace('<w:pPr>', '<w:pPr><w:jc w:val="left"/>')
-                    }
+        $tblWNode = $tblPrNode.SelectSingleNode("./w:tblW", $namespaceManager)
+        if (-not $tblWNode) {
+            $tblWNode = $document.CreateElement("w", "tblW", $namespaceManager.LookupNamespace("w"))
+            [void]$tblPrNode.PrependChild($tblWNode)
+        }
+        [void]$tblWNode.SetAttribute("w", $namespaceManager.LookupNamespace("w"), "5000")
+        [void]$tblWNode.SetAttribute("type", $namespaceManager.LookupNamespace("w"), "pct")
 
-                    return $paragraph -replace '^(<w:p\b[^>]*>)', '$1<w:pPr><w:jc w:val="left"/></w:pPr>'
-                },
-                [System.Text.RegularExpressions.RegexOptions]::Singleline
-            )
-        },
-        [System.Text.RegularExpressions.RegexOptions]::Singleline
-    )
+        $tblLayoutNode = $tblPrNode.SelectSingleNode("./w:tblLayout", $namespaceManager)
+        if (-not $tblLayoutNode) {
+            $tblLayoutNode = $document.CreateElement("w", "tblLayout", $namespaceManager.LookupNamespace("w"))
+            [void]$tblPrNode.AppendChild($tblLayoutNode)
+        }
+        [void]$tblLayoutNode.SetAttribute("type", $namespaceManager.LookupNamespace("w"), "autofit")
 
-    [System.IO.File]::WriteAllText($XmlPath, $updated, $encoding)
-    return $script:tableParagraphCount
-}
+        $paragraphNodes = @($tableNode.SelectNodes(".//w:tc//w:p", $namespaceManager))
+        foreach ($paragraphNode in $paragraphNodes) {
+            $tableParagraphCount++
 
-function Update-TableAutoFit {
-    param(
-        [string]$XmlPath
-    )
-
-    $encoding = [System.Text.UTF8Encoding]::new($false)
-    $content = [System.IO.File]::ReadAllText($XmlPath, $encoding)
-    $script:tableAutoFitCount = 0
-
-    $updated = [regex]::Replace(
-        $content,
-        '<w:tbl\b[\s\S]*?</w:tbl>',
-        {
-            param($tableMatch)
-
-            $table = $tableMatch.Value
-            $script:tableAutoFitCount++
-
-            if ($table -notmatch '<w:tblPr>') {
-                return $table -replace '^(<w:tbl\b[^>]*>)', '$1<w:tblPr><w:tblW w:w="5000" w:type="pct"/><w:tblLayout w:type="autofit"/></w:tblPr>'
+            $pPrNode = $paragraphNode.SelectSingleNode("./w:pPr", $namespaceManager)
+            if (-not $pPrNode) {
+                $pPrNode = $document.CreateElement("w", "pPr", $namespaceManager.LookupNamespace("w"))
+                if ($paragraphNode.FirstChild) {
+                    [void]$paragraphNode.InsertBefore($pPrNode, $paragraphNode.FirstChild)
+                }
+                else {
+                    [void]$paragraphNode.AppendChild($pPrNode)
+                }
             }
 
-            $tblPrRegex = [regex]::new('<w:tblPr>(?<props>[\s\S]*?)</w:tblPr>', [System.Text.RegularExpressions.RegexOptions]::Singleline)
-            return $tblPrRegex.Replace(
-                $table,
-                {
-                    param($tblPrMatch)
+            $jcNode = $pPrNode.SelectSingleNode("./w:jc", $namespaceManager)
+            if (-not $jcNode) {
+                $jcNode = $document.CreateElement("w", "jc", $namespaceManager.LookupNamespace("w"))
+                if ($pPrNode.FirstChild) {
+                    [void]$pPrNode.InsertBefore($jcNode, $pPrNode.FirstChild)
+                }
+                else {
+                    [void]$pPrNode.AppendChild($jcNode)
+                }
+            }
 
-                    $props = $tblPrMatch.Groups["props"].Value
+            [void]$jcNode.SetAttribute("val", $namespaceManager.LookupNamespace("w"), "left")
+        }
+    }
 
-                    if ($props -match '<w:tblW\b[^>]*/>') {
-                        $props = [regex]::Replace($props, '<w:tblW\b[^>]*/>', '<w:tblW w:w="5000" w:type="pct"/>', 1)
-                    }
-                    else {
-                        $props = '<w:tblW w:w="5000" w:type="pct"/>' + $props
-                    }
+    [System.IO.File]::WriteAllText($XmlPath, $document.OuterXml, $encoding)
 
-                    if ($props -match '<w:tblLayout\b[^>]*/>') {
-                        $props = [regex]::Replace($props, '<w:tblLayout\b[^>]*/>', '<w:tblLayout w:type="autofit"/>', 1)
-                    }
-                    else {
-                        $props += '<w:tblLayout w:type="autofit"/>'
-                    }
-
-                    return "<w:tblPr>$props</w:tblPr>"
-                },
-                1
-            )
-        },
-        [System.Text.RegularExpressions.RegexOptions]::Singleline
-    )
-
-    [System.IO.File]::WriteAllText($XmlPath, $updated, $encoding)
-    return $script:tableAutoFitCount
+    return @{
+        TableAutoFitCount = $tableAutoFitCount
+        TableParagraphCount = $tableParagraphCount
+    }
 }
 
 function Update-StylesXml {
@@ -227,10 +242,16 @@ $zipPath = Join-Path -Path $tempRoot -ChildPath "source.zip"
 $extractPath = Join-Path -Path $tempRoot -ChildPath "unzipped"
 
 try {
+    Write-StageProgress -Stage 1 -Status "Resolving input and output paths"
     [System.IO.Directory]::CreateDirectory($tempRoot) | Out-Null
+
+    Write-StageProgress -Stage 2 -Status "Copying source DOCX to temporary workspace"
     [System.IO.File]::Copy($resolvedInput, $zipPath, $true)
+
+    Write-StageProgress -Stage 3 -Status "Extracting DOCX archive"
     [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractPath)
 
+    Write-StageProgress -Stage 4 -Status "Locating Word XML parts"
     $documentXmlPath = Join-Path -Path $extractPath -ChildPath "word\document.xml"
     $stylesXmlPath = Join-Path -Path $extractPath -ChildPath "word\styles.xml"
     if (-not (Test-Path -LiteralPath $documentXmlPath)) {
@@ -240,16 +261,36 @@ try {
         throw "Missing word\\styles.xml in $resolvedInput"
     }
 
-    $replacedCount = Update-DocumentXml -XmlPath $documentXmlPath -FillColor $InlineFill
-    $codeBlockCount = Update-CodeBlockParagraphs -XmlPath $documentXmlPath -FillColor $CodeBlockFill -Indent $CodeBlockIndent
-    $tableCellParagraphCount = Update-TableCellParagraphAlignment -XmlPath $documentXmlPath
-    $tableAutoFitCount = Update-TableAutoFit -XmlPath $documentXmlPath
+    $documentXml = New-Object System.Xml.XmlDocument
+    $documentXml.PreserveWhitespace = $true
+    $documentXml.Load($documentXmlPath)
+    $documentNamespaceManager = New-Object System.Xml.XmlNamespaceManager($documentXml.NameTable)
+    $documentNamespaceManager.AddNamespace("w", "http://schemas.openxmlformats.org/wordprocessingml/2006/main")
+
+    Write-StageProgress -Stage 5 -Status "Updating document.xml content"
+    Write-SubStageProgress -Stage "5.1" -Status "Updating inline styles"
+    $replacedCount = Update-DocumentXml -Document $documentXml -NamespaceManager $documentNamespaceManager -FillColor $InlineFill
+    Write-SubStageProgress -Stage "5.2" -Status "Updating code block paragraphs"
+    $codeBlockCount = Update-CodeBlockParagraphs -Document $documentXml -NamespaceManager $documentNamespaceManager -FillColor $CodeBlockFill -Indent $CodeBlockIndent
+    Write-SubStageProgress -Stage "5.3" -Status "Updating table formatting"
+    $documentXml.Save($documentXmlPath)
+    $tableFormattingOutput = @(Update-TableFormatting -XmlPath $documentXmlPath)
+    if ($tableFormattingOutput.Count -gt 1) {
+        $tableFormattingOutput[0..($tableFormattingOutput.Count - 2)] | ForEach-Object { Write-Output $_ }
+    }
+    $tableFormattingResult = $tableFormattingOutput[-1]
+    $tableCellParagraphCount = $tableFormattingResult.TableParagraphCount
+    $tableAutoFitCount = $tableFormattingResult.TableAutoFitCount
+
+    Write-StageProgress -Stage 6 -Status "Updating styles.xml content"
     Update-StylesXml -XmlPath $stylesXmlPath
 
+    Write-StageProgress -Stage 7 -Status "Preparing output file"
     if (Test-Path -LiteralPath $resolvedOutput) {
         [System.IO.File]::Delete($resolvedOutput)
     }
 
+    Write-StageProgress -Stage 8 -Status "Repacking DOCX"
     [System.IO.Compression.ZipFile]::CreateFromDirectory(
         $extractPath,
         $resolvedOutput,
@@ -262,6 +303,7 @@ try {
     Write-Output ("CodeBlockCount=" + $codeBlockCount)
     Write-Output ("TableCellParagraphCount=" + $tableCellParagraphCount)
     Write-Output ("TableAutoFitCount=" + $tableAutoFitCount)
+    Complete-StageProgress
 }
 finally {
     if (Test-Path -LiteralPath $tempRoot) {

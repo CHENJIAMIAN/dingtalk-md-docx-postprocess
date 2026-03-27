@@ -54,11 +54,11 @@ try {
     }
 
     $firstTable = $tables[0].Value
-    if ($firstTable -notmatch '<w:tblW w:w="5000" w:type="pct"/>') {
+    if ($firstTable -notmatch '<w:tblW w:w="5000" w:type="pct"\s*/>') {
         throw "Expected first table width to be set to 100% of the window"
     }
 
-    if ($firstTable -notmatch '<w:tblLayout w:type="autofit"/>') {
+    if ($firstTable -notmatch '<w:tblLayout w:type="autofit"\s*/>') {
         throw "Expected first table layout to be autofit"
     }
 

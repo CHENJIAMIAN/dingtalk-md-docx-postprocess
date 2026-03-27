@@ -49,6 +49,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\fix-docx-inline-style.ps1 
 脚本会打印阶段进度，避免大文档处理时看起来像卡死。  
 The script prints stage progress so large-document processing does not look frozen.
 
+处理效果示意如下：  
+An example of the processed output is shown below.
+
+<img width="2229" height="1084" alt="Image" src="https://github.com/user-attachments/assets/43443e9f-7539-4d85-a007-5802dced71b3" />
+
 输出示例：  
 Example output:
 

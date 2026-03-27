@@ -129,6 +129,62 @@ function Update-TableCellParagraphAlignment {
     return $script:tableParagraphCount
 }
 
+function Update-TableAutoFit {
+    param(
+        [string]$XmlPath
+    )
+
+    $encoding = [System.Text.UTF8Encoding]::new($false)
+    $content = [System.IO.File]::ReadAllText($XmlPath, $encoding)
+    $script:tableAutoFitCount = 0
+
+    $updated = [regex]::Replace(
+        $content,
+        '<w:tbl\b[\s\S]*?</w:tbl>',
+        {
+            param($tableMatch)
+
+            $table = $tableMatch.Value
+            $script:tableAutoFitCount++
+
+            if ($table -notmatch '<w:tblPr>') {
+                return $table -replace '^(<w:tbl\b[^>]*>)', '$1<w:tblPr><w:tblW w:w="5000" w:type="pct"/><w:tblLayout w:type="autofit"/></w:tblPr>'
+            }
+
+            $tblPrRegex = [regex]::new('<w:tblPr>(?<props>[\s\S]*?)</w:tblPr>', [System.Text.RegularExpressions.RegexOptions]::Singleline)
+            return $tblPrRegex.Replace(
+                $table,
+                {
+                    param($tblPrMatch)
+
+                    $props = $tblPrMatch.Groups["props"].Value
+
+                    if ($props -match '<w:tblW\b[^>]*/>') {
+                        $props = [regex]::Replace($props, '<w:tblW\b[^>]*/>', '<w:tblW w:w="5000" w:type="pct"/>', 1)
+                    }
+                    else {
+                        $props = '<w:tblW w:w="5000" w:type="pct"/>' + $props
+                    }
+
+                    if ($props -match '<w:tblLayout\b[^>]*/>') {
+                        $props = [regex]::Replace($props, '<w:tblLayout\b[^>]*/>', '<w:tblLayout w:type="autofit"/>', 1)
+                    }
+                    else {
+                        $props += '<w:tblLayout w:type="autofit"/>'
+                    }
+
+                    return "<w:tblPr>$props</w:tblPr>"
+                },
+                1
+            )
+        },
+        [System.Text.RegularExpressions.RegexOptions]::Singleline
+    )
+
+    [System.IO.File]::WriteAllText($XmlPath, $updated, $encoding)
+    return $script:tableAutoFitCount
+}
+
 function Update-StylesXml {
     param(
         [string]$XmlPath
@@ -146,6 +202,17 @@ function Update-StylesXml {
     )
 
     [System.IO.File]::WriteAllText($XmlPath, $updated, $encoding)
+}
+
+# Override the original default path helper to avoid invalid characters in output file names.
+function Get-DefaultOutputPath {
+    param(
+        [string]$SourcePath
+    )
+
+    $directory = Split-Path -Path $SourcePath -Parent
+    $name = [System.IO.Path]::GetFileNameWithoutExtension($SourcePath)
+    return Join-Path -Path $directory -ChildPath ($name + "_processed.docx")
 }
 
 $resolvedInput = (Resolve-Path -LiteralPath $InputPath).Path
@@ -176,6 +243,7 @@ try {
     $replacedCount = Update-DocumentXml -XmlPath $documentXmlPath -FillColor $InlineFill
     $codeBlockCount = Update-CodeBlockParagraphs -XmlPath $documentXmlPath -FillColor $CodeBlockFill -Indent $CodeBlockIndent
     $tableCellParagraphCount = Update-TableCellParagraphAlignment -XmlPath $documentXmlPath
+    $tableAutoFitCount = Update-TableAutoFit -XmlPath $documentXmlPath
     Update-StylesXml -XmlPath $stylesXmlPath
 
     if (Test-Path -LiteralPath $resolvedOutput) {
@@ -193,6 +261,7 @@ try {
     Write-Output ("ReplacedCount=" + $replacedCount)
     Write-Output ("CodeBlockCount=" + $codeBlockCount)
     Write-Output ("TableCellParagraphCount=" + $tableCellParagraphCount)
+    Write-Output ("TableAutoFitCount=" + $tableAutoFitCount)
 }
 finally {
     if (Test-Path -LiteralPath $tempRoot) {

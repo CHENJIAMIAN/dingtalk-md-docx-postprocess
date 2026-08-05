@@ -1,3 +1,11 @@
+[English](./README.en.md)
+
+<!-- codex-github-rules:bilingual-summary -->
+> **中文简介**：修复钉钉 Markdown 导出为 DOCX 后格式问题的工具
+>
+> **English summary**: A tool for fixing formatting issues after exporting DingTalk Markdown to DOCX
+
+---
 # dingtalk-md-docx-postprocess
 
 用于处理钉钉 Markdown 导出为 DOCX 后的格式问题。  
